@@ -105,12 +105,7 @@ defmodule Oban.Met.Reporter do
 
   @impl GenServer
   def handle_info(:checkpoint, %State{conf: conf} = state) do
-    meta = %{conf: conf, plugin: __MODULE__}
-
-    state =
-      :telemetry.span([:oban, :plugin], meta, fn ->
-        if Peer.leader?(conf.name), do: checkpoint(state, meta), else: {state, meta}
-      end)
+    state = if Peer.leader?(conf.name), do: checkpoint(state), else: state
 
     {:noreply, schedule_checks(state)}
   end
@@ -135,7 +130,9 @@ defmodule Oban.Met.Reporter do
 
   # Checking
 
-  defp checkpoint(%State{conf: conf} = state, meta) do
+  defp checkpoint(%State{conf: conf} = state) do
+    meta = %{conf: conf, plugin: __MODULE__}
+
     fun = fn ->
       state =
         state
@@ -145,27 +142,29 @@ defmodule Oban.Met.Reporter do
       %{state | checks: checks(state)}
     end
 
-    case Repo.transaction(conf, fun, on_exhausted: :log) do
-      {:ok, state} ->
-        metrics =
-          for {_key, counts} <- state.checks,
-              count <- counts,
-              do: Map.update!(count, :value, &Gauge.new/1)
+    :telemetry.span([:oban, :plugin], meta, fn ->
+      case Repo.transaction(conf, fun, on_exhausted: :log) do
+        {:ok, state} ->
+          metrics =
+            for {_key, counts} <- state.checks,
+                count <- counts,
+                do: Map.update!(count, :value, &Gauge.new/1)
 
-        payload = %{
-          metrics: metrics,
-          name: inspect(conf.name),
-          node: conf.node,
-          time: System.system_time(:second)
-        }
+          payload = %{
+            metrics: metrics,
+            name: inspect(conf.name),
+            node: conf.node,
+            time: System.system_time(:second)
+          }
 
-        Notifier.notify(conf, :metrics, payload)
+          Notifier.notify(conf, :metrics, payload)
 
-        {%{state | check_counter: state.check_counter + 1}, meta}
+          {%{state | check_counter: state.check_counter + 1}, meta}
 
-      {:error, reason} ->
-        {state, Map.put(meta, :error, reason)}
-    end
+        {:error, reason} ->
+          {state, Map.put(meta, :error, reason)}
+      end
+    end)
   end
 
   defp create_estimate_function(%{auto_migrate: true, function_created?: false} = state) do

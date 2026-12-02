@@ -5,6 +5,13 @@ defmodule Oban.Met.ReporterTest do
   alias Oban.Met.{Repo, Reporter}
 
   @name Oban.Reporter
+  @manual :timer.hours(1)
+
+  # The stager shares the sandbox connection, and under load its polls starve the checkpoint.
+  @reporter_alone [peer: Oban.Peers.Isolated, stager: false, testing: :disabled]
+
+  # Outlasts Oban.Repo.transaction's ~5s of retries on a failed checkpoint threefold.
+  @reporter_timeout :timer.seconds(15)
 
   setup :start_supervised_oban
 
@@ -57,14 +64,14 @@ defmodule Oban.Met.ReporterTest do
       Repo.query!("ALTER TABLE _oban_jobs RENAME TO oban_jobs", [])
     end
 
-    @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
+    @tag oban_opts: @reporter_alone
     test "wrapping each checkpoint's queries in a plugin span", %{conf: conf} do
-      pid = start_supervised!({Reporter, conf: conf, name: @name})
+      pid = start_supervised!({Reporter, conf: conf, name: @name, check_interval: @manual})
 
       attach_span_handler(pid)
       send(pid, :checkpoint)
 
-      assert {[{:start, start_meta} | queries], stop_meta} = receive_span(1_000)
+      assert {[{:start, start_meta} | queries], {:stop, stop_meta}} = receive_span()
 
       assert %{conf: ^conf, plugin: Reporter} = start_meta
       assert [_ | _] = queries
@@ -73,19 +80,59 @@ defmodule Oban.Met.ReporterTest do
       refute Map.has_key?(stop_meta, :error)
     end
 
+    @tag oban_opts: @reporter_alone
+    test "counting each completed checkpoint", %{conf: conf} do
+      pid = start_supervised!({Reporter, conf: conf, name: @name, check_interval: @manual})
+
+      attach_span_handler(pid)
+
+      for count <- 1..2 do
+        send(pid, :checkpoint)
+
+        assert {_, {:stop, _}} = receive_span()
+        assert %{check_counter: ^count} = :sys.get_state(pid)
+      end
+    end
+
     @tag :capture_log
-    @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
+    @tag oban_opts: @reporter_alone
     test "recording a failed checkpoint's error in the span's stop metadata", %{conf: conf} do
       broken = fn _prefix -> "SELECT broken(" end
 
-      pid = start_supervised!({Reporter, conf: conf, name: @name, estimate_function: broken})
+      pid =
+        start_supervised!(
+          {Reporter, conf: conf, name: @name, estimate_function: broken, check_interval: @manual}
+        )
 
       attach_span_handler(pid)
       send(pid, :checkpoint)
 
-      assert {[{:start, _} | _], stop_meta} = receive_span(15_000)
+      assert {[{:start, _} | _], {:stop, stop_meta}} = receive_span()
 
       assert %{conf: ^conf, plugin: Reporter, error: %Postgrex.Error{}} = stop_meta
+    end
+
+    @tag :capture_log
+    @tag oban_opts: @reporter_alone
+    test "crashing on an exception raised during a checkpoint", %{conf: conf} do
+      raising = fn _prefix -> raise ArgumentError, "bad estimate function" end
+
+      pid =
+        start_supervised!(
+          {Reporter,
+           conf: conf, name: @name, estimate_function: raising, check_interval: @manual},
+          restart: :temporary
+        )
+
+      ref = Process.monitor(pid)
+      attach_span_handler(pid)
+      send(pid, :checkpoint)
+
+      assert {[{:start, _} | _], {:exception, meta}} = receive_span()
+      assert %{conf: ^conf, plugin: Reporter, kind: :error, reason: %ArgumentError{}} = meta
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, {%ArgumentError{}, _stacktrace}},
+                     @reporter_timeout
     end
 
     @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
@@ -186,7 +233,12 @@ defmodule Oban.Met.ReporterTest do
     test = self()
     handler = make_ref()
 
-    events = [[:oban, :plugin, :start], [:oban, :plugin, :stop], [:oban, :met, :repo, :query]]
+    events = [
+      [:oban, :plugin, :start],
+      [:oban, :plugin, :stop],
+      [:oban, :plugin, :exception],
+      [:oban, :met, :repo, :query]
+    ]
 
     :telemetry.attach_many(
       handler,
@@ -201,15 +253,15 @@ defmodule Oban.Met.ReporterTest do
     on_exit(fn -> :telemetry.detach(handler) end)
   end
 
-  defp receive_span(timeout, events \\ []) do
+  defp receive_span(events \\ []) do
     receive do
-      {:stop, meta} ->
-        {Enum.reverse(events), meta}
+      {event, _meta} = last when event in [:stop, :exception] ->
+        {Enum.reverse(events), last}
 
-      {event, meta} when event in [:start, :query] ->
-        receive_span(timeout, [{event, meta} | events])
+      {event, _meta} = next when event in [:start, :query] ->
+        receive_span([next | events])
     after
-      timeout -> flunk("no stop event after #{inspect(Enum.reverse(events))}")
+      @reporter_timeout -> flunk("no stop event after #{inspect(Enum.reverse(events))}")
     end
   end
 

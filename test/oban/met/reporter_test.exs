@@ -58,34 +58,34 @@ defmodule Oban.Met.ReporterTest do
     end
 
     @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
-    test "emitting plugin telemetry around each checkpoint's queries", %{conf: conf} do
-      test = self()
-      handler = "reporter-plugin-span"
-
-      :telemetry.attach_many(
-        handler,
-        [[:oban, :plugin, :start], [:oban, :plugin, :stop], [:oban, :met, :repo, :query]],
-        fn
-          [:oban, :plugin, event], _measure, %{plugin: Reporter, conf: ^conf}, _ ->
-            send(test, event)
-
-          [:oban, :met, :repo, :query], _measure, %{repo: Repo}, _ ->
-            send(test, :query)
-
-          _event, _measure, _meta, _ ->
-            :ok
-        end,
-        nil
-      )
-
+    test "wrapping each checkpoint's queries in a plugin span", %{conf: conf} do
       pid = start_supervised!({Reporter, conf: conf, name: @name})
+
+      attach_span_handler(pid)
       send(pid, :checkpoint)
 
-      assert [:start | queries] = receive_until_stop([])
+      assert {[{:start, start_meta} | queries], stop_meta} = receive_span(1_000)
+
+      assert %{conf: ^conf, plugin: Reporter} = start_meta
       assert [_ | _] = queries
-      assert Enum.all?(queries, &(&1 == :query))
-    after
-      :telemetry.detach("reporter-plugin-span")
+      assert Enum.all?(queries, &match?({:query, %{repo: Repo}}, &1))
+      assert %{conf: ^conf, plugin: Reporter} = stop_meta
+      refute Map.has_key?(stop_meta, :error)
+    end
+
+    @tag :capture_log
+    @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
+    test "recording a failed checkpoint's error in the span's stop metadata", %{conf: conf} do
+      broken = fn _prefix -> "SELECT broken(" end
+
+      pid = start_supervised!({Reporter, conf: conf, name: @name, estimate_function: broken})
+
+      attach_span_handler(pid)
+      send(pid, :checkpoint)
+
+      assert {[{:start, _} | _], stop_meta} = receive_span(15_000)
+
+      assert %{conf: ^conf, plugin: Reporter, error: %Postgrex.Error{}} = stop_meta
     end
 
     @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
@@ -112,10 +112,14 @@ defmodule Oban.Met.ReporterTest do
     test "skipping checks when the instance is a follower", %{conf: conf} do
       pid = start_supervised!({Reporter, conf: conf, name: @name})
 
+      attach_span_handler(pid)
       Notifier.listen(conf.name, [:metrics])
       send(pid, :checkpoint)
 
       refute_receive {:notification, :metrics, _}, 20
+
+      :sys.get_state(pid)
+      refute_received {:start, _}
     end
 
     @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
@@ -178,12 +182,34 @@ defmodule Oban.Met.ReporterTest do
     end
   end
 
-  defp receive_until_stop(events) do
+  defp attach_span_handler(reporter) do
+    test = self()
+    handler = make_ref()
+
+    events = [[:oban, :plugin, :start], [:oban, :plugin, :stop], [:oban, :met, :repo, :query]]
+
+    :telemetry.attach_many(
+      handler,
+      events,
+      fn
+        event, _measure, meta, _ when self() == reporter -> send(test, {List.last(event), meta})
+        _event, _measure, _meta, _ -> :ok
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp receive_span(timeout, events \\ []) do
     receive do
-      :stop -> Enum.reverse(events)
-      event when event in [:start, :query] -> receive_until_stop([event | events])
+      {:stop, meta} ->
+        {Enum.reverse(events), meta}
+
+      {event, meta} when event in [:start, :query] ->
+        receive_span(timeout, [{event, meta} | events])
     after
-      1_000 -> flunk("no stop event after #{inspect(Enum.reverse(events))}")
+      timeout -> flunk("no stop event after #{inspect(Enum.reverse(events))}")
     end
   end
 

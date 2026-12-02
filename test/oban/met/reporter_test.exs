@@ -58,6 +58,37 @@ defmodule Oban.Met.ReporterTest do
     end
 
     @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
+    test "emitting plugin telemetry around each checkpoint's queries", %{conf: conf} do
+      test = self()
+      handler = "reporter-plugin-span"
+
+      :telemetry.attach_many(
+        handler,
+        [[:oban, :plugin, :start], [:oban, :plugin, :stop], [:oban, :met, :repo, :query]],
+        fn
+          [:oban, :plugin, event], _measure, %{plugin: Reporter, conf: ^conf}, _ ->
+            send(test, event)
+
+          [:oban, :met, :repo, :query], _measure, %{repo: Repo}, _ ->
+            send(test, :query)
+
+          _event, _measure, _meta, _ ->
+            :ok
+        end,
+        nil
+      )
+
+      pid = start_supervised!({Reporter, conf: conf, name: @name})
+      send(pid, :checkpoint)
+
+      assert [:start | queries] = receive_until_stop([])
+      assert [_ | _] = queries
+      assert Enum.all?(queries, &(&1 == :query))
+    after
+      :telemetry.detach("reporter-plugin-span")
+    end
+
+    @tag oban_opts: [peer: Oban.Peers.Isolated, testing: :disabled]
     test "resetting checks without any updated counts", %{conf: conf} do
       pid = start_supervised!({Reporter, conf: conf, name: @name})
 
@@ -144,6 +175,15 @@ defmodule Oban.Met.ReporterTest do
 
       assert "available" in utake(metrics, "state")
       assert ~w(alpha gamma) = utake(metrics, "queue")
+    end
+  end
+
+  defp receive_until_stop(events) do
+    receive do
+      :stop -> Enum.reverse(events)
+      event when event in [:start, :query] -> receive_until_stop([event | events])
+    after
+      1_000 -> flunk("no stop event after #{inspect(Enum.reverse(events))}")
     end
   end
 

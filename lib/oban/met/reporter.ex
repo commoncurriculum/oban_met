@@ -105,7 +105,12 @@ defmodule Oban.Met.Reporter do
 
   @impl GenServer
   def handle_info(:checkpoint, %State{conf: conf} = state) do
-    state = if Peer.leader?(conf.name), do: checkpoint(state), else: state
+    meta = %{conf: conf, plugin: __MODULE__}
+
+    state =
+      :telemetry.span([:oban, :plugin], meta, fn ->
+        if Peer.leader?(conf.name), do: checkpoint(state, meta), else: {state, meta}
+      end)
 
     {:noreply, schedule_checks(state)}
   end
@@ -130,7 +135,7 @@ defmodule Oban.Met.Reporter do
 
   # Checking
 
-  defp checkpoint(%State{conf: conf} = state) do
+  defp checkpoint(%State{conf: conf} = state, meta) do
     fun = fn ->
       state =
         state
@@ -156,10 +161,10 @@ defmodule Oban.Met.Reporter do
 
         Notifier.notify(conf, :metrics, payload)
 
-        %{state | check_counter: state.check_counter + 1}
+        {%{state | check_counter: state.check_counter + 1}, meta}
 
-      {:error, _reason} ->
-        state
+      {:error, reason} ->
+        {state, Map.put(meta, :error, reason)}
     end
   end
 
